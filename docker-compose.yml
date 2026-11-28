@@ -1,0 +1,15 @@
+services:
+  api:
+    build: .
+    image: youth-substitution-check:local
+    container_name: youth-substitution-check
+    ports:
+      - "8000:8000"
+    environment:
+      CHECK_DB_PATH: /data/check.db
+    volumes:
+      - check-data:/data
+    restart: unless-stopped
+
+volumes:
+  check-data:

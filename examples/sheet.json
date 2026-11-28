@@ -1,0 +1,37 @@
+{
+  "roster": ["陈一", "李二", "王三", "赵四", "孙五", "周六", "吴七", "郑八"],
+  "starters": ["陈一", "李二", "王三", "赵四", "孙五"],
+  "total_seconds": 5400,
+  "target_player": "李二",
+  "required_seconds": 4000,
+  "events": [
+    {
+      "kind": "substitution",
+      "time": 900,
+      "pairs": [
+        { "off_player": "王三", "on_player": "周六" },
+        { "off_player": "李二", "on_player": "周六" }
+      ]
+    },
+    {
+      "kind": "goal",
+      "time": 1600,
+      "scorer": "赵四"
+    },
+    {
+      "kind": "substitution",
+      "time": 2700,
+      "pairs": [
+        { "off_player": "李二", "on_player": "郑八" },
+        { "off_player": "孙五", "on_player": "吴七" }
+      ]
+    },
+    {
+      "kind": "substitution",
+      "time": 4200,
+      "pairs": [
+        { "off_player": "赵四", "on_player": "王三" }
+      ]
+    }
+  ]
+}
