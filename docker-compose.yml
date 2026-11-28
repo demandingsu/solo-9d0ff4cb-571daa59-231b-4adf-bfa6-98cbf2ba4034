@@ -1,10 +1,30 @@
+# Two independent API instances sharing one SQLite database volume.
+#
+#   http://localhost:8000/docs   (api-1)
+#   http://localhost:8001/docs   (api-2)
+#
+# Both containers mount the same `check-data` volume and therefore the same
+# /data/check.db.  Confirmations from either instance are serialized by SQLite
+# (BEGIN IMMEDIATE + WAL), so interleaved confirmations both survive.
 services:
-  api:
+  api-1:
     build: .
     image: youth-substitution-check:local
-    container_name: youth-substitution-check
+    container_name: youth-substitution-check-1
     ports:
       - "8000:8000"
+    environment:
+      CHECK_DB_PATH: /data/check.db
+    volumes:
+      - check-data:/data
+    restart: unless-stopped
+
+  api-2:
+    build: .
+    image: youth-substitution-check:local
+    container_name: youth-substitution-check-2
+    ports:
+      - "8001:8000"
     environment:
       CHECK_DB_PATH: /data/check.db
     volumes:

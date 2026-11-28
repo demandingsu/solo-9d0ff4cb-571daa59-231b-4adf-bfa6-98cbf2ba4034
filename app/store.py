@@ -1,4 +1,21 @@
-"""SQLite persistence for submissions, sheets, events and results."""
+"""SQLite persistence for submissions, sheets, events and results.
+
+The database may be shared by several API processes (see ``docker-compose.yml``).
+All correctness therefore relies on SQLite transactions rather than on the
+in-process lock:
+
+* Writes use ``BEGIN IMMEDIATE``.  That takes the database write lock up front,
+  so the read-check-solve-write cycle of a confirmation is serialized across
+  processes.  A confirmation always sees every confirmation committed before
+  it and can never overwrite one with a stale copy of the event list.
+* Reads use a deferred ``BEGIN`` and read the submission row and its events
+  inside that single read transaction.  In WAL mode this yields one committed
+  snapshot, so the events, result and revision in a detail response always
+  belong to the same version.
+* Readers use a separate connection and SQLite's WAL snapshot isolation, so a
+  detail query keeps working (and sees the last committed version) while
+  another process is still recomputing a confirmation.
+"""
 
 from __future__ import annotations
 
@@ -6,12 +23,16 @@ import json
 import os
 import sqlite3
 import threading
+import time
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterator
 
 DEFAULT_DB_PATH = os.environ.get("CHECK_DB_PATH", "/data/check.db")
+
+#: How long a writer waits for another process' write lock before failing.
+BUSY_TIMEOUT_MS = 30_000
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS submissions (
@@ -45,12 +66,17 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-class Store:
-    """Thread-safe SQLite store.
+def _is_locked(exc: sqlite3.OperationalError) -> bool:
+    message = str(exc).lower()
+    return "locked" in message or "busy" in message
 
-    A single connection guarded by a lock is plenty for a demo API and keeps
-    transaction handling simple.  ``check_same_thread=False`` is required
-    because FastAPI runs synchronous handlers in a thread pool.
+
+class Store:
+    """Thread-safe SQLite store usable by several processes at once.
+
+    ``check_same_thread=False`` is required because FastAPI runs synchronous
+    handlers in a thread pool.  The write connection and the read connection
+    are kept separate so a long recomputation never blocks a detail query.
     """
 
     def __init__(self, path: str = DEFAULT_DB_PATH):
@@ -58,25 +84,88 @@ class Store:
         if path != ":memory:":
             os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         self._lock = threading.RLock()
-        self._conn = sqlite3.connect(path, check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA foreign_keys = ON")
-        self._conn.execute("PRAGMA journal_mode = WAL")
-        with self._lock, self._conn:
-            self._conn.executescript(_SCHEMA)
+        self._conn = self._connect(path)
+        if path == ":memory:":
+            # A second connection would see a different in-memory database.
+            self._read_conn = self._conn
+            self._read_lock = self._lock
+        else:
+            self._read_conn = self._connect(path)
+            self._read_lock = threading.RLock()
+        self._init_schema()
+
+    @staticmethod
+    def _connect(path: str) -> sqlite3.Connection:
+        conn = sqlite3.connect(
+            path,
+            timeout=BUSY_TIMEOUT_MS / 1000,
+            check_same_thread=False,
+            isolation_level=None,  # explicit BEGIN/COMMIT below
+        )
+        conn.row_factory = sqlite3.Row
+        conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
+        conn.execute("PRAGMA foreign_keys = ON")
+        # WAL keeps readers independent from the writer; it is a database-wide,
+        # persistent setting, so a concurrent instance simply reuses it.
+        for attempt in range(50):
+            try:
+                conn.execute("PRAGMA journal_mode = WAL")
+                break
+            except sqlite3.OperationalError as exc:
+                if not _is_locked(exc) or attempt == 49:
+                    raise
+                time.sleep(0.05)
+        return conn
+
+    def _init_schema(self) -> None:
+        with self._lock:
+            for attempt in range(50):
+                try:
+                    self._conn.executescript(_SCHEMA)
+                    return
+                except sqlite3.OperationalError as exc:
+                    if not _is_locked(exc) or attempt == 49:
+                        raise
+                    time.sleep(0.05)
 
     def close(self) -> None:
         with self._lock:
+            if self._read_conn is not self._conn:
+                with self._read_lock:
+                    self._read_conn.close()
             self._conn.close()
 
+    # -- transactions ---------------------------------------------------
+
     @contextmanager
-    def _tx(self) -> Iterator[sqlite3.Connection]:
+    def _write_tx(self) -> Iterator[sqlite3.Connection]:
+        """Exclusive write transaction, serialized across processes."""
         with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
             try:
                 yield self._conn
-                self._conn.commit()
-            except Exception:
-                self._conn.rollback()
+                self._conn.execute("COMMIT")
+            except BaseException:
+                try:
+                    self._conn.execute("ROLLBACK")
+                except sqlite3.OperationalError:
+                    # SQLite may already have rolled the transaction back.
+                    pass
+                raise
+
+    @contextmanager
+    def _read_tx(self) -> Iterator[sqlite3.Connection]:
+        """One consistent committed snapshot, without blocking the writer."""
+        with self._read_lock:
+            self._read_conn.execute("BEGIN")
+            try:
+                yield self._read_conn
+                self._read_conn.execute("COMMIT")
+            except BaseException:
+                try:
+                    self._read_conn.execute("ROLLBACK")
+                except sqlite3.OperationalError:
+                    pass
                 raise
 
     # -- writes ---------------------------------------------------------
@@ -95,7 +184,7 @@ class Store:
     ) -> str:
         submission_id = uuid.uuid4().hex
         now = _now()
-        with self._tx() as conn:
+        with self._write_tx() as conn:
             conn.execute(
                 "INSERT INTO submissions (id, created_at, updated_at, status, "
                 "total_seconds, target_player, required_seconds, roster_json, "
@@ -114,27 +203,30 @@ class Store:
                     json.dumps(result, ensure_ascii=False),
                 ),
             )
-            self._write_events(conn, submission_id, events)
+            for position, event in enumerate(events):
+                self._insert_event(conn, submission_id, position, event)
         return submission_id
 
-    def _write_events(
-        self, conn: sqlite3.Connection, submission_id: str, events: list[dict[str, Any]]
+    @staticmethod
+    def _insert_event(
+        conn: sqlite3.Connection,
+        submission_id: str,
+        position: int,
+        event: dict[str, Any],
     ) -> None:
-        conn.execute("DELETE FROM events WHERE submission_id = ?", (submission_id,))
-        for position, event in enumerate(events):
-            conn.execute(
-                "INSERT INTO events (submission_id, position, kind, time, scorer, "
-                "selected_option, pairs_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (
-                    submission_id,
-                    position,
-                    event["kind"],
-                    event["time"],
-                    event.get("scorer"),
-                    event.get("selected_option"),
-                    json.dumps(event["pairs"], ensure_ascii=False),
-                ),
-            )
+        conn.execute(
+            "INSERT INTO events (submission_id, position, kind, time, scorer, "
+            "selected_option, pairs_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                submission_id,
+                position,
+                event["kind"],
+                event["time"],
+                event.get("scorer"),
+                event.get("selected_option"),
+                json.dumps(event["pairs"], ensure_ascii=False),
+            ),
+        )
 
     def prepare_confirmation(
         self,
@@ -143,28 +235,30 @@ class Store:
         option: int,
         solve: Callable[[dict[str, Any], list[dict[str, Any]]], tuple[str, dict[str, Any]]],
     ) -> tuple[str, Any]:
-        """Validate and apply a confirmation inside one locked transaction.
+        """Validate and apply a confirmation inside one exclusive transaction.
 
-        ``solve(row, events)`` runs the solver and returns ``(status, result)``;
-        it may raise :class:`app.solver.InfeasibleError` to abort.  The whole
-        read-check-solve-write cycle holds the store lock, so a second
-        confirmation of the same entry cannot slip in between.
+        ``BEGIN IMMEDIATE`` is taken *before* reading, so two processes
+        confirming different substitutions cannot both work from the same
+        stale event list: the second waits, then re-reads the first one's
+        committed confirmation and adds its own on top.  ``solve(row, events)``
+        may raise :class:`app.solver.InfeasibleError`; the transaction is then
+        rolled back, leaving the stored row, result and revision untouched.
 
         Returns ``(outcome, payload)`` where outcome is ``"updated"`` with the
-        freshly stored row, or an error outcome with a ``(status_code, message)``
-        tuple.
+        snapshot written by *this* transaction, or an error outcome with a
+        ``(status_code, message)`` tuple.
         """
-        with self._lock:
-            row = self._conn.execute(
+        with self._write_tx() as conn:
+            row = conn.execute(
                 "SELECT * FROM submissions WHERE id = ?", (submission_id,)
             ).fetchone()
             if row is None:
                 return "missing", (404, "提交记录不存在")
-            events = self._conn.execute(
+            event_rows = conn.execute(
                 "SELECT * FROM events WHERE submission_id = ? ORDER BY position",
                 (submission_id,),
             ).fetchall()
-            full = self._row_to_dict(row, events)
+            full = self._row_to_dict(row, event_rows)
             records = [dict(event) for event in full["events"]]
 
             if not 0 <= event_index < len(records):
@@ -187,53 +281,42 @@ class Store:
                 )
 
             target["selected_option"] = option
+            # Solving inside the write transaction is intentional: the result
+            # stored below is derived from exactly the events in this version.
             status, result = solve(full, records)
-            with self._tx() as conn:
-                self._write_events(conn, submission_id, records)
-                conn.execute(
-                    "UPDATE submissions SET updated_at = ?, status = ?, "
-                    "result_json = ?, revision = revision + 1 WHERE id = ?",
-                    (
-                        _now(),
-                        status,
-                        json.dumps(result, ensure_ascii=False),
-                        submission_id,
-                    ),
-                )
-            fresh = self.get_submission_unlocked(submission_id)
-            return "updated", fresh
 
-    def get_submission_unlocked(self, submission_id: str) -> dict[str, Any] | None:
-        """Read one submission; caller must already hold the lock/txn."""
-        row = self._conn.execute(
-            "SELECT * FROM submissions WHERE id = ?", (submission_id,)
-        ).fetchone()
-        if row is None:
-            return None
-        events = self._conn.execute(
-            "SELECT * FROM events WHERE submission_id = ? ORDER BY position",
-            (submission_id,),
-        ).fetchall()
-        return self._row_to_dict(row, events)
+            # Only the confirmed entry changes; other confirmations committed
+            # by another process stay intact.
+            conn.execute(
+                "UPDATE events SET selected_option = ? "
+                "WHERE submission_id = ? AND position = ?",
+                (option, submission_id, event_index),
+            )
+            conn.execute(
+                "UPDATE submissions SET updated_at = ?, status = ?, "
+                "result_json = ?, revision = revision + 1 WHERE id = ?",
+                (
+                    _now(),
+                    status,
+                    json.dumps(result, ensure_ascii=False),
+                    submission_id,
+                ),
+            )
+            # Read the version written by this transaction, not whatever a
+            # concurrent process may commit after us.
+            fresh = self._load(conn, submission_id)
+            assert fresh is not None
+        return "updated", fresh
 
     # -- reads ----------------------------------------------------------
 
     def get_submission(self, submission_id: str) -> dict[str, Any] | None:
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM submissions WHERE id = ?", (submission_id,)
-            ).fetchone()
-            if row is None:
-                return None
-            events = self._conn.execute(
-                "SELECT * FROM events WHERE submission_id = ? ORDER BY position",
-                (submission_id,),
-            ).fetchall()
-        return self._row_to_dict(row, events)
+        with self._read_tx() as conn:
+            return self._load(conn, submission_id)
 
     def list_submissions(self) -> list[dict[str, Any]]:
-        with self._lock:
-            rows = self._conn.execute(
+        with self._read_tx() as conn:
+            rows = conn.execute(
                 "SELECT * FROM submissions ORDER BY created_at DESC, rowid DESC"
             ).fetchall()
         result = []
@@ -252,6 +335,21 @@ class Store:
                 }
             )
         return result
+
+    def _load(
+        self, conn: sqlite3.Connection, submission_id: str
+    ) -> dict[str, Any] | None:
+        """Load the row and its events from one connection/snapshot."""
+        row = conn.execute(
+            "SELECT * FROM submissions WHERE id = ?", (submission_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        events = conn.execute(
+            "SELECT * FROM events WHERE submission_id = ? ORDER BY position",
+            (submission_id,),
+        ).fetchall()
+        return self._row_to_dict(row, events)
 
     @staticmethod
     def _row_to_dict(row: sqlite3.Row, events: list[sqlite3.Row]) -> dict[str, Any]:
